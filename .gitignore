@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# Machine/session-specific calibration state
+calibration.json
+calibration_history/
+
+# Sweep logs and acquisition output
+*.csv
+*_20[0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
