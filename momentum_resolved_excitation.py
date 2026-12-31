@@ -17,6 +17,7 @@ Usage
 
 # LightField .NET assemblies must be loaded before any other local imports
 import clr
+import glob
 import os
 import sys
 
@@ -28,7 +29,6 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 sys.path.append(LIGHTFIELD_DIR)
 sys.path.append(ADDIN_VIEWS_DIR)
-
 clr.AddReference("PrincetonInstruments.LightField.AutomationV4")
 clr.AddReference("PrincetonInstruments.LightFieldAddInSupportServices")
 clr.AddReference("PrincetonInstruments.LightFieldViewV4")
@@ -51,10 +51,10 @@ import numpy as np
 import pm100d
 import k10cr2
 import sc30
+import mff101
 import kdc101_bfp_calibration as kdc
 import bfp_calibration as bfp
-from momentum_sweep import build_k_sequence, run_sweep
-from bfp_sweep import recovery_pass, save_csv as bfp_save_csv
+from momentum_sweep import build_k_sequence
 from power_convergence import converge_power, TOLERANCE_MW
 
 
@@ -67,10 +67,10 @@ BAUD            = 19200
 TARGET_TEMP_C   = -70.0
 TEMP_TOLERANCE  = 2.0         # degrees C
 
-HWP_DEFAULT_DEG = 6.0
-GLP_DEFAULT_DEG = 86.0
-POL_P_DEG       = 112.0       # P-pol (from sweep-ple.py)
-POL_S_DEG       = 22.0        # S-pol (from sweep-ple.py)
+HWP_DEFAULT_DEG = 66.0
+GLP_DEFAULT_DEG = 75.0
+POL_P_DEG       = 133.0       # P-pol
+POL_S_DEG       = 43.0        # S-pol
 
 WL_TOLERANCE_NM  = 0.5
 WL_POLL_INTERVAL = 1.0
@@ -176,7 +176,7 @@ def save_log(log, out_dir):
     path      = os.path.join(out_dir, f"momentum_excitation_{timestamp}.csv")
     fields    = [
         "k_parallel", "k_parallel_predicted", "motor_deg", "wavelength_nm", "power_mw",
-        "glp_deg", "hwp_deg", "input_pol_label", "integration_s",
+        "glp_deg", "hwp_deg", "input_pol_label", "output_pol_label", "integration_s",
         "file_index", "lf_file", "skipped",
     ]
     with open(path, "w", newline="") as f:
@@ -191,9 +191,14 @@ def save_log(log, out_dir):
 # Menu option A — Mirror calibration
 # ---------------------------------------------------------------------------
 
-def _verification_row(cal, k_target, pred_pix, actual_pix):
+def _verification_row(cal, k_target, pred_pix, actual_pix, motor_deg=None,
+                      actual_x_pix=None):
     """
     Build one row for the mirror-calibration CSV.
+
+    motor_deg is the motor position read back after the move (None if the move
+    failed).  It is logged together with motor_k0_deg so (motor, pixel) pairs
+    can be re-fitted offline to choose a non-linear correction from real data.
 
     predicted_k_parallel is the k|| inferred from the observed pixel through the
     trusted lamp mapping ((actual_pixel - k0_pixel) / pixels_per_k) — i.e. the
@@ -209,6 +214,9 @@ def _verification_row(cal, k_target, pred_pix, actual_pix):
         "predicted_k_parallel": pred_k,
         "predicted_pixel":      pred_pix,
         "actual_pixel":         actual_pix,
+        "motor_deg":            motor_deg,
+        "motor_k0_deg":         cal.motor_k0_deg,
+        "actual_x_pixel":       actual_x_pix,
     }
 
 
@@ -227,18 +235,182 @@ def _save_verification_csv(log):
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
-            ["target_k_parallel", "predicted_k_parallel", "predicted_pixel", "actual_pixel"]
+            ["target_k_parallel", "predicted_k_parallel", "predicted_pixel", "actual_pixel",
+             "motor_deg", "motor_k0_deg", "motor_offset_deg", "actual_x_pixel"]
         )
         for r in rows:
             pk = r["predicted_k_parallel"]
             ap = r["actual_pixel"]
+            md = r.get("motor_deg")
+            m0 = r.get("motor_k0_deg")
             writer.writerow([
                 f"{r['target_k_parallel']:+.4f}",
                 "" if pk is None else f"{pk:+.4f}",
                 f"{r['predicted_pixel']:.1f}",
                 "" if ap is None else f"{ap:.1f}",
+                "" if md is None else f"{md:+.5f}",
+                "" if m0 is None else f"{m0:+.5f}",
+                "" if md is None or m0 is None else f"{md - m0:+.5f}",
+                "" if r.get("actual_x_pixel") is None else f"{r['actual_x_pixel']:.1f}",
             ])
     return path
+
+
+PIXEL_ERROR_OK_THRESHOLD_PX = 6.0
+
+
+def _average_abs_pixel_error(log):
+    """
+    Mean |actual_pixel - predicted_pixel| over the verification-sweep log rows
+    that recorded an actual pixel. Returns None if no row has one (e.g. every
+    point was skipped or the user never entered a pixel value).
+    """
+    errors = [
+        abs(r["actual_pixel"] - r["predicted_pixel"])
+        for r in log
+        if r.get("actual_pixel") is not None
+    ]
+    if not errors:
+        return None
+    return sum(errors) / len(errors)
+
+
+def _print_x_walkoff(log, cal):
+    """
+    Fit x-pixel vs k|| (from the trusted lamp mapping of the y-pixel) over the
+    rows where both were entered, and print the walk-off across the slit and
+    the scan-line rotation angle.  Silent if fewer than 2 such rows.
+    """
+    pts = [((r["actual_pixel"] - cal.k0_pixel) / cal.pixels_per_k, r["actual_x_pixel"])
+           for r in log
+           if r.get("actual_x_pixel") is not None and r.get("actual_pixel") is not None]
+    if len(pts) < 2 or cal.pixels_per_k == 0:
+        return
+    k = np.array([p[0] for p in pts]); x = np.array([p[1] for p in pts])
+    if np.ptp(k) == 0:
+        return
+    slope, x0 = np.polyfit(k, x, 1)
+    angle = np.degrees(np.arctan2(slope, abs(cal.pixels_per_k)))
+    k_hi = float(k[np.argmax(np.abs(k))])
+    print("\nX walk-off across the slit (linear fit of x-pixel vs k||):")
+    print(f"  x at k|| = 0        : {x0:.1f} px")
+    print(f"  x at k|| = {k_hi:+.2f}   : {x0 + slope * k_hi:.1f} px  "
+          f"(walk {slope * k_hi:+.1f} px)")
+    print(f"  slope               : {slope:+.2f} px per unit k||")
+    print(f"  scan-line rotation  : {angle:+.2f} deg relative to the slit-normal axis")
+
+
+def _cal_pixel_error_on_log(cal, log):
+    """
+    (mean |error|, max |error|) in px of `cal`'s forward model
+    pixel = k0_pixel + pixels_per_k * k_from_motor(motor) against every logged
+    row that has both a motor read-back and an actual pixel.  None if no row has.
+    """
+    errors = [
+        abs(r["actual_pixel"]
+            - (cal.k0_pixel + cal.pixels_per_k * kdc.k_from_motor(r["motor_deg"], cal)))
+        for r in log
+        if r.get("actual_pixel") is not None and r.get("motor_deg") is not None
+    ]
+    if not errors:
+        return None
+    return sum(errors) / len(errors), max(errors)
+
+
+def _list_calibration_files():
+    """
+    Sorted list of calibration*.json files in SCRIPT_DIR, for the user to pick
+    a starting calibration from in Option A. Excludes calibration_highk*.json —
+    those belong to the separate, incompatible high-k-only calibration domain
+    used by momentum_resolved_excitation_highk.py and are never valid here.
+    """
+    paths = glob.glob(os.path.join(SCRIPT_DIR, "calibration*.json"))
+    return sorted(p for p in paths if "highk" not in os.path.basename(p).lower())
+
+
+def _load_calibration_checked(path):
+    """
+    Load a calibration from `path` and run the corrupt-calibration sanity
+    check (k_per_deg implying more than ANGLE_LIMIT_DEG of travel to reach
+    k||=1). Returns the CalibrationData, or None if the user declines to use
+    a calibration that failed the check.
+    """
+    cal = bfp.load_calibration(path)
+    print(f"Loaded calibration from {path}")
+
+    # The quadratic term is disabled: refit_quadratic fitted a2 with a global
+    # x² model while motor_for_k / k_from_motor apply it as a gated
+    # (x - x_edge)² term beyond |k|=0.8, so any nonzero k2_coeff adds error.
+    # Linear (pixel_offset + slope) is used everywhere until a single
+    # consistent non-linear model replaces it.
+    old_k2 = getattr(cal, "k2_coeff", 0.0)
+    if old_k2 != 0.0:
+        print(
+            f"  [NOTE] k2_coeff = {old_k2:+.6f} in this file is ignored (set to 0 — "
+            "linear model only).\n"
+            "         pixel_offset and k_per_deg were fitted together with it, so run an\n"
+            "         Option A verification sweep to refit them linearly."
+        )
+    cal.k2_coeff = 0.0
+
+    if abs(cal.k_per_deg) > 0:
+        deg_per_k = abs(1.0 / cal.k_per_deg)
+        if deg_per_k > kdc.ANGLE_LIMIT_DEG:
+            print(
+                f"\n  [WARNING] This calibration is likely corrupt.\n"
+                f"  k_per_deg = {cal.k_per_deg:+.6f} implies {deg_per_k:.1f}°"
+                f" of motor travel to reach k||=1 (limit ±{kdc.ANGLE_LIMIT_DEG}°)."
+            )
+            confirm = input("  Use it anyway? [y/N]: ").strip().lower()
+            if confirm != "y":
+                print("  Rejected.")
+                return None
+
+    return cal
+
+
+def _prompt_calibration_source(default_path=None):
+    """
+    List every calibration*.json file found in SCRIPT_DIR (see
+    _list_calibration_files) and let the user pick one to load.
+
+    If `default_path` is given and present among the listed files, pressing
+    Enter with no input loads it directly instead of re-prompting.
+
+    Returns the loaded CalibrationData, or None if no calibration files exist
+    (or the chosen one failed the corrupt-calibration sanity check and the
+    user declined to use it anyway) — callers fall back to their normal
+    "no calibration" handling (a fresh 4-step calibration).
+    """
+    files = _list_calibration_files()
+    if not files:
+        return None
+
+    default_active = default_path is not None and default_path in files
+
+    print("\n" + "─" * 60)
+    print("  CALIBRATION SOURCE")
+    print("─" * 60)
+    for i, path in enumerate(files, start=1):
+        tag = "  (default — press Enter)" if default_active and path == default_path else ""
+        print(f"  [{i}] {os.path.basename(path)}{tag}")
+
+    if len(files) == 1:
+        print("  Only one calibration file found — using it.")
+        return _load_calibration_checked(files[0])
+
+    prompt = f"Select 1-{len(files)}" + (" [Enter = default]: " if default_active else ": ")
+    while True:
+        raw = input(prompt).strip()
+        if raw == "" and default_active:
+            return _load_calibration_checked(default_path)
+        try:
+            idx = int(raw)
+        except ValueError:
+            idx = None
+        if idx is not None and 1 <= idx <= len(files):
+            return _load_calibration_checked(files[idx - 1])
+        print(f"  Enter a number between 1 and {len(files)}.")
 
 
 def _pixel_verification_sweep(device, cal):
@@ -343,6 +515,18 @@ def _pixel_verification_sweep(device, cal):
             log.append(_verification_row(cal, k_target, pred_pix, None))
             continue
 
+        motor_now = kdc.read_motor_position(device, cal)
+
+        # Optional x (slit-direction) pixel — logged only, never fitted.
+        # Used to measure the diagonal walk-off of the beam across the slit.
+        actual_x_pix = None
+        raw_x = input("  Actual x-pixel? (Enter to skip):\n  > ").strip()
+        if raw_x:
+            try:
+                actual_x_pix = float(raw_x)
+            except ValueError:
+                print("  Invalid x-pixel — not logged.")
+
         raw = input(
             "  Actual pixel? (Enter to skip, or type CCD pixel to refine calibration):\n  > "
         ).strip()
@@ -352,7 +536,6 @@ def _pixel_verification_sweep(device, cal):
                 actual_pix  = float(raw)
                 pixel_error = actual_pix - pred_pix
 
-                motor_now = kdc.read_motor_position(device, cal)
                 if abs(motor_now - cal.motor_k0_deg) > 1e-4:
                     old_ppd      = cal.pixels_per_deg
                     old_kpd      = cal.k_per_deg
@@ -382,7 +565,10 @@ def _pixel_verification_sweep(device, cal):
                         )
                     else:
                         observations.append((motor_now, actual_pix))
-                        new_cal = kdc.refit_quadratic(cal, observations)
+                        # Linear refit (pixel_offset + slope) only — see the
+                        # k2_coeff note in _load_calibration_checked().
+                        new_cal = kdc.refit_calibration(cal, observations)
+                        new_cal.k2_coeff = 0.0
                         new_off = getattr(new_cal, "pixel_offset", 0.0)
 
                         # Secondary guard: reject if k_per_deg ends up physically
@@ -401,22 +587,21 @@ def _pixel_verification_sweep(device, cal):
                         else:
                             cal   = new_cal
                             n_obs = len(observations)
-                            if n_obs < 4:  # refit_quadratic prints its own summary for 4+
-                                print(f"\n  ── Calibration updated ({n_obs} point{'s' if n_obs > 1 else ''}) ──")
-                                print(f"     pixels_per_deg : {old_ppd:+.3f}  →  {cal.pixels_per_deg:+.3f}")
-                                print(f"     pixel_offset   : {old_off:+.1f}  →  {new_off:+.1f} px")
-                                print(f"     k_per_deg      : {old_kpd:+.4f}  →  {cal.k_per_deg:+.4f}")
-                                print(f"     pixel error    : {pixel_error:+.1f} px")
-                                resids = [
-                                    p - (cal.k0_pixel + new_off
-                                         + cal.pixels_per_deg * (m - cal.motor_k0_deg))
-                                    for m, p in observations
-                                ]
-                                rms     = (sum(r**2 for r in resids) / n_obs) ** 0.5
-                                max_err = max(abs(r) for r in resids)
-                                print(f"     RMS residual   : {rms:.1f} px  |  max error: {max_err:.1f} px")
+                            print(f"\n  ── Calibration updated ({n_obs} point{'s' if n_obs > 1 else ''}) ──")
+                            print(f"     pixels_per_deg : {old_ppd:+.3f}  →  {cal.pixels_per_deg:+.3f}")
+                            print(f"     pixel_offset   : {old_off:+.1f}  →  {new_off:+.1f} px")
+                            print(f"     k_per_deg      : {old_kpd:+.4f}  →  {cal.k_per_deg:+.4f}")
+                            print(f"     pixel error    : {pixel_error:+.1f} px")
+                            resids = [
+                                p - (cal.k0_pixel + new_off
+                                     + cal.pixels_per_deg * (m - cal.motor_k0_deg))
+                                for m, p in observations
+                            ]
+                            rms     = (sum(r**2 for r in resids) / n_obs) ** 0.5
+                            max_err = max(abs(r) for r in resids)
+                            print(f"     RMS residual   : {rms:.1f} px  |  max error: {max_err:.1f} px")
 
-                            # Re-aim remaining points using the updated (possibly quadratic) model.
+                            # Re-aim remaining points using the updated linear model.
                             n_remaining = len(k_ordered) - visit_idx - 1
                             if n_remaining > 0 and cal.k_per_deg != 0:
                                 for fi in range(visit_idx + 1, len(k_ordered)):
@@ -429,7 +614,8 @@ def _pixel_verification_sweep(device, cal):
                 print("  Invalid pixel value — skipping.")
                 actual_pix = None
 
-        log.append(_verification_row(cal, k_target, pred_pix, actual_pix))
+        log.append(_verification_row(cal, k_target, pred_pix, actual_pix, motor_now,
+                                     actual_x_pix))
 
     return cal, log
 
@@ -441,36 +627,14 @@ def option_a_calibrate():
     print("=" * 60)
 
     # ── Step 1: obtain a starting calibration ─────────────────────────────
-    cal    = None
     device = None
 
-    if os.path.exists(bfp.CALIB_JSON):
-        saved = bfp.load_calibration()
-        print(f"\nFound saved calibration: {bfp.CALIB_JSON}")
-        print(f"  k_per_deg      = {saved.k_per_deg:+.6f} k/deg")
-        print(f"  pixels_per_k   = {saved.pixels_per_k:+.4f} px/k")
-        print(f"  motor_k0_deg   = {saved.motor_k0_deg:.3f}°")
-        use = input("Import this calibration? [Y/n]: ").strip().lower()
-        if use != "n":
-            if abs(saved.k_per_deg) > 0:
-                deg_per_k = abs(1.0 / saved.k_per_deg)
-                if deg_per_k > kdc.ANGLE_LIMIT_DEG:
-                    print(
-                        f"\n  [WARNING] This calibration is likely corrupt.\n"
-                        f"  k_per_deg = {saved.k_per_deg:+.6f} implies {deg_per_k:.1f}°"
-                        f" of motor travel to reach k||=1 (limit ±{kdc.ANGLE_LIMIT_DEG}°).\n"
-                        "  Cause: a bad pixel entry during a previous in-situ refit.\n"
-                        "  Recommendation: decline import and run fresh full calibration."
-                    )
-                    confirm = input("  Import anyway? [y/N]: ").strip().lower()
-                    if confirm != "y":
-                        cal = None   # force fresh calibration below
-                    else:
-                        cal = saved
-                else:
-                    cal = saved
-            else:
-                cal = saved
+    fresh = input(
+        "\nRun a fresh calibration from scratch, ignoring any saved "
+        "calibration files? [y/N]: "
+    ).strip().lower() == "y"
+
+    cal = None if fresh else _prompt_calibration_source()
 
     try:
         if cal is None:
@@ -491,9 +655,33 @@ def option_a_calibrate():
         if do_sweep != "n":
             if device is None:
                 device = kdc.connect_stage()
+            cal_before_sweep = cal
             cal, sweep_log = _pixel_verification_sweep(device, cal)
-            bfp.save_calibration(cal)
-            print(f"\nRefined calibration saved to {bfp.CALIB_JSON}")
+
+            # Score BOTH calibrations against the logged (motor, pixel) pairs.
+            # The sweep's own predicted-vs-actual error is not a fair test of
+            # the starting calibration: in-sweep refits re-aim later points,
+            # which hides how far off the starting calibration really is.
+            err_before = _cal_pixel_error_on_log(cal_before_sweep, sweep_log)
+            err_after  = _cal_pixel_error_on_log(cal, sweep_log)
+
+            if err_before is None or err_after is None:
+                print("\nNo pixel readings logged — calibration left unchanged.")
+                cal = cal_before_sweep
+            else:
+                print("\nPixel error over the sweep  (mean |actual - model| / max):")
+                print(f"  starting calibration : {err_before[0]:5.2f} px / {err_before[1]:5.1f} px")
+                print(f"  refined calibration  : {err_after[0]:5.2f} px / {err_after[1]:5.1f} px")
+                if err_after[0] < err_before[0]:
+                    bfp.save_calibration(cal)
+                    print(f"\nRefined calibration saved to {bfp.CALIB_JSON}")
+                else:
+                    print("Starting calibration is as good or better — kept, nothing saved.")
+                    cal = cal_before_sweep
+                if min(err_before[0], err_after[0]) < PIXEL_ERROR_OK_THRESHOLD_PX:
+                    print("Calibration is damn near perfect")
+
+            _print_x_walkoff(sweep_log, cal)
 
             csv_path = _save_verification_csv(sweep_log)
             if csv_path:
@@ -555,17 +743,24 @@ def option_b_sweep(cal):
 """)
     input("Press Enter to confirm and continue...")
 
-    # Load calibration if not passed in from Option A
-    if cal is None:
-        if not os.path.exists(bfp.CALIB_JSON):
-            print("\nNo calibration found. Run Option A first.")
-            return
-        cal = bfp.load_calibration()
-        print(f"Loaded calibration: k_per_deg = {cal.k_per_deg:+.6f}")
+    # Let the user pick which calibration file to load — overrides whatever
+    # `cal` was passed in from a previous Option A run, so every Option B run
+    # makes its own explicit choice. Pressing Enter defaults to
+    # calibration_best.json.
+    chosen_cal = _prompt_calibration_source(
+        default_path=os.path.join(SCRIPT_DIR, "calibration_best.json")
+    )
+    if chosen_cal is not None:
+        cal = chosen_cal
+    elif cal is None:
+        print("\nNo calibration found. Run Option A first.")
+        return
+    print(f"Using calibration: k_per_deg = {cal.k_per_deg:+.6f}")
 
     # All resource handles initialised to None so the finally block can clean
     # up whatever subset was successfully opened.
     sc30_ser  = None
+    flipper   = None
     rm        = None
     instr     = None
     auto      = None
@@ -588,6 +783,16 @@ def option_b_sweep(cal):
         if test_p is None:
             raise RuntimeError("PM100D test reading returned None — check USB connection.")
         print(f"PM100D OK — test reading: {test_p * 1e3:.4f} mW\n")
+
+        # ── 2b. MFF101 flipper (power meter mount) ─────────────────────────
+        flipper = mff101.open_flipper()
+        mff101.move_to_position(flipper, 1)
+        print("MFF101 connected — Position 1 (horizontal).\n")
+
+        # ── 2c. Laser shutter ──────────────────────────────────────────────
+        with serial.Serial(PORT, BAUD, timeout=2) as pre_ser:
+            ack = set_shutter(pre_ser, False)
+        print(f"Laser shutter closed.  Response: {ack!r}\n")
 
         # ── 3. LightField ──────────────────────────────────────────────────
         print("Starting LightField in background...")
@@ -714,9 +919,9 @@ def option_b_sweep(cal):
         glp_start = float(glp_in) if glp_in else GLP_DEFAULT_DEG
         hwp_start = float(hwp_in) if hwp_in else HWP_DEFAULT_DEG
         amin_in   = input(f"GLP angle_min for power convergence (deg) [Enter = {GLP_DEFAULT_DEG}]: ").strip()
-        amax_in   = input(f"GLP angle_max for power convergence (deg) [Enter = 100.0]: ").strip()
+        amax_in   = input(f"GLP angle_max for power convergence (deg) [Enter = 90.0]: ").strip()
         angle_min = float(amin_in) if amin_in else GLP_DEFAULT_DEG
-        angle_max = float(amax_in) if amax_in else 100.0
+        angle_max = float(amax_in) if amax_in else 90.0
         k10cr2.set_angle(glp_stage, glp_start)
         k10cr2.set_angle(hwp_stage, hwp_start)
         print(f"GLP: {k10cr2.get_angle(glp_stage):.4f}°  |  "
@@ -858,11 +1063,18 @@ def option_b_sweep(cal):
             print("Waiting 5 s for laser to stabilize...")
             time.sleep(5)
 
+            # Flip the power meter into the beam for the power reads
+            mff101.move_to_position(flipper, 2)
+            print("MFF101 -> Position 2 (vertical, power meter in beam).")
+
             # Per-point loop
             try:
                 for visit_idx, (k_target, motor_target, k_idx) in enumerate(
                     zip(k_ordered, motor_ordered, k_indices)
                 ):
+                    if visit_idx > 0:
+                        mff101.move_to_position(flipper, 2)
+
                     # Alignment check — never before the first point
                     if alignment_mode and visit_idx > 0 and visit_idx % alignment_interval == 0:
                         do_alignment_check(ser, sc30_ser)
@@ -911,6 +1123,7 @@ def option_b_sweep(cal):
                             "glp_deg":              round(glp_deg, 4),
                             "hwp_deg":              round(hwp_deg, 4),
                             "input_pol_label":      input_pol_label,
+                            "output_pol_label":     pol_label,
                             "integration_s":        int_time_s,
                             "file_index":           k_idx,
                             "lf_file":              "",
@@ -925,10 +1138,15 @@ def option_b_sweep(cal):
                     pred_k     = kdc.k_from_motor(actual_pos, cal)
                     print(f"  Motor at {actual_pos:+.4f}°  →  k|| predicted: {pred_k:+.4f}")
 
-                    # Open SC30, read power, acquire LightField frame, close SC30
-                    sc30.open_shutter(sc30_ser)
+                    # Register power at this momentum (flipper still in Position 2),
+                    # then flip the power meter out of the beam
                     p_mw = pm100d.get_power(instr) * 1e3
-                    print(f"  SC30 open.  Power: {p_mw:.3f} mW")
+                    print(f"  Power at k|| = {pred_k:+.4f}: {p_mw:.3f} mW")
+                    mff101.move_to_position(flipper, 1)
+                    time.sleep(0.5)
+
+                    # Open SC30, acquire LightField frame, close SC30
+                    sc30.open_shutter(sc30_ser)
                     print("  Acquiring LightField frame...")
                     saved_path = lf_acquire_k(
                         experiment, pred_k, k_idx, n_total,
@@ -948,6 +1166,7 @@ def option_b_sweep(cal):
                         "glp_deg":              round(glp_deg, 4),
                         "hwp_deg":              round(hwp_deg, 4),
                         "input_pol_label":      input_pol_label,
+                        "output_pol_label":     pol_label,
                         "integration_s":        int_time_s,
                         "file_index":           k_idx,
                         "lf_file":              saved_path,
@@ -1022,6 +1241,13 @@ def option_b_sweep(cal):
         if rm is not None and instr is not None:
             pm100d.close_meter(rm, instr)
 
+        if flipper is not None:
+            try:
+                mff101.close_flipper(flipper)
+                print("MFF101 closed.")
+            except Exception:
+                pass
+
         print("All connections closed.")
 
         # Offer laser standby
@@ -1046,85 +1272,6 @@ def option_b_sweep(cal):
 
 
 # ---------------------------------------------------------------------------
-# Menu option C — BFP sweep (calibrate + pixel sweep, no LightField)
-# ---------------------------------------------------------------------------
-
-def option_c_bfp_sweep(cal):
-    """Calibrate (or load) → momentum sweep with pixel verification → update JSON."""
-    print("\n" + "=" * 60)
-    print("  OPTION C — BFP SWEEP")
-    print("=" * 60)
-
-    device = None
-    log    = []
-
-    # Offer to import a saved calibration if none is active
-    if cal is None and os.path.exists(bfp.CALIB_JSON):
-        saved = bfp.load_calibration()
-        print(f"\nFound saved calibration: {bfp.CALIB_JSON}")
-        print(f"  k_per_deg      = {saved.k_per_deg:+.6f} k/deg")
-        print(f"  motor_k0_deg   = {saved.motor_k0_deg:.3f}°")
-        if abs(saved.k_per_deg) > 0:
-            deg_per_k = abs(1.0 / saved.k_per_deg)
-            print(f"  deg to k||=1   = {deg_per_k:.2f}°", end="")
-            if deg_per_k > kdc.ANGLE_LIMIT_DEG:
-                print(f"  ← EXCEEDS safety limit ±{kdc.ANGLE_LIMIT_DEG}°  [CORRUPT]")
-            else:
-                print()
-        use = input("Import this calibration? [Y/n]: ").strip().lower()
-        if use != "n":
-            cal = saved
-
-    try:
-        device = kdc.connect_stage()
-
-        if cal is None:
-            cal = bfp.run_calibration(device)
-            if cal is None:
-                print("\nCalibration failed or was aborted.")
-                return None
-            bfp.save_calibration(cal)
-            print(f"Calibration saved to {bfp.CALIB_JSON}")
-
-        log, cal = run_sweep(device, cal)
-
-        # Persist the in-situ refined calibration immediately after the sweep
-        bfp.save_calibration(cal)
-        print(f"\nCalibration updated and saved to {bfp.CALIB_JSON}")
-
-        if any(e.get("skipped") for e in log):
-            log = recovery_pass(log)
-
-    except KeyboardInterrupt:
-        print("\n\nInterrupted by user (Ctrl-C).")
-    except Exception as exc:
-        print(f"\n[ERROR] {exc}")
-
-    finally:
-        if device is not None:
-            k0_pos = cal.motor_k0_deg if cal is not None else 0.0
-            print(f"\nReturning stage to k||=0 ({k0_pos:.3f}°)...")
-            try:
-                kdc._raw_move_to(device, k0_pos)
-                print(f"  Stage at {kdc._get_position(device):.3f}°.")
-            except Exception as exc:
-                print(f"  Warning: {exc}")
-            kdc.disconnect_stage(device)
-
-    if log:
-        path      = bfp_save_csv(log, SCRIPT_DIR)
-        n_ok      = sum(1 for e in log if not e.get("skipped"))
-        n_skipped = sum(1 for e in log if e.get("skipped"))
-        n_pixels  = sum(1 for e in log if e.get("actual_pixel") is not None)
-        print(f"\nCSV saved to: {path}")
-        print(f"  {n_ok} acquired  |  {n_skipped} skipped  |  {n_pixels} pixel(s) recorded")
-    else:
-        print("\nNo data logged.")
-
-    return cal
-
-
-# ---------------------------------------------------------------------------
 # Main menu
 # ---------------------------------------------------------------------------
 
@@ -1134,6 +1281,7 @@ def main():
     cal = None
     if os.path.exists(bfp.CALIB_JSON):
         cal = bfp.load_calibration()
+        cal.k2_coeff = 0.0   # linear model only (see _load_calibration_checked)
         print(f"Loaded calibration from {bfp.CALIB_JSON}  "
               f"(k_per_deg = {cal.k_per_deg:+.6f})")
 
@@ -1143,7 +1291,6 @@ def main():
         print("=" * 60)
         print("  A — Mirror calibration")
         print("  B — Momentum-resolved excitation sweep")
-        print("  C — BFP sweep (pixel verification, no LightField)")
         print("  Q — Quit")
         if cal is not None:
             print(f"  [Calibration: k_per_deg = {cal.k_per_deg:+.6f}]")
@@ -1156,15 +1303,11 @@ def main():
                 cal = result
         elif choice == "B":
             option_b_sweep(cal)
-        elif choice == "C":
-            result = option_c_bfp_sweep(cal)
-            if result is not None:
-                cal = result
         elif choice == "Q":
             print("Exiting.")
             break
         else:
-            print("  Enter A, B, C, or Q.")
+            print("  Enter A, B, or Q.")
 
 
 if __name__ == "__main__":

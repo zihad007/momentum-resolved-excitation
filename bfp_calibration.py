@@ -207,8 +207,12 @@ def save_calibration(cal, path=CALIB_JSON):
     existing["k2_coeff"]     = getattr(cal, "k2_coeff", 0.0)
     existing["pixel_offset"] = getattr(cal, "pixel_offset", 0.0)
     existing["timestamp"] = datetime.now().isoformat()
-    with open(path, "w") as f:
+    # Write to a temp file then atomically replace — avoids a truncated/partial
+    # calibration.json if a concurrent reader opens the file mid-write.
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w") as f:
         json.dump(existing, f, indent=2)
+    os.replace(tmp_path, path)
     print(f"Calibration updated: {path}  (k2_coeff = {existing['k2_coeff']:+.6f}, "
           f"pixel_offset = {existing['pixel_offset']:+.1f} px)")
     return path
@@ -218,7 +222,15 @@ def load_calibration(path=CALIB_JSON):
     """Load CalibrationData from JSON produced by save_calibration()."""
     from dataclasses import fields as dc_fields
     with open(path) as f:
-        data = json.load(f)
+        try:
+            data = json.load(f)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"{path} is corrupt ({exc}). This usually means it was read while "
+                "another process was mid-write. Check calibration_history/ for "
+                "the most recent valid backup, or run Option A and start a fresh "
+                "calibration from scratch."
+            ) from exc
     data.pop("timestamp", None)
 
     # Extract k2_coeff / pixel_offset before filtering — they may not be declared

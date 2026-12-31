@@ -19,6 +19,11 @@ Usage (standalone):
     moves GLP and automatically adjusts HWP, then prints final angles.
 """
 
+import warnings
+
+# pylablib imports pkg_resources internally; the warning is harmless here.
+warnings.filterwarnings("ignore", message="pkg_resources is deprecated", category=UserWarning)
+
 from pylablib.devices import Thorlabs
 
 # Serial-number prefix for K10CR2 devices (Thorlabs convention: 55xxxxxxx)

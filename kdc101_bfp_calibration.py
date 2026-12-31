@@ -12,7 +12,9 @@ The objective back focal plane maps each in-plane wavevector k_|| to a
 unique pixel on the CCD.  Because the BFP is the Fourier plane of the
 objective, pixel position maps LINEARLY to k_||:
 
-    k_|| = sin(θ_in) / NA      (normalized; k_|| = ±1 at the NA edge)
+    k_|| = n * sin(θ_in)       (in units of k0 = 2π/λ; n = immersion index,
+                                θ_in = angle in the glass/oil; k_|| = ±1 is the
+                                glass-air critical angle, k_|| = ±NA the pupil edge)
 
 Four calibration steps establish the complete three-way correspondence:
 
@@ -44,6 +46,7 @@ CALIB_DELTA_DEG  = 0.200        # Motor step used in Step 4 calibration (degrees
 ANGLE_LIMIT_DEG  = 10.0         # |Δangle from k=0| hard safety ceiling (degrees)
 K0_MIDPOINT_TOL_PX = 3.0        # max |k0_pixel − lamp-disk midpoint| before warning (px)
 PIXEL_OFFSET_LIMIT_PX = 50.0    # |pixel_offset| above this → refit considered corrupt (px)
+K2_ONSET_K       = 0.8          # |k_|| below which the k2_coeff quadratic term is disabled
 NA               = 1.3          # Objective numerical aperture
 N_MEDIUM         = 1.515        # Refractive index of immersion medium (1.515 oil, 1.33 water, 1.0 air)
 POLLING_MS       = 250          # Kinesis polling interval (ms)
@@ -89,18 +92,26 @@ class CalibrationData:
     pixels_per_deg : pixels / motor-degree at x=0  (signed; = k_per_deg * pixels_per_k)
     k_per_deg      : linear k/motor-degree term  (a1 in quadratic model)
     motor_k0_deg   : Motor position (°) when beam was centred at k_|| = 0
-    k2_coeff       : quadratic correction — k(x) = k_per_deg*x + k2_coeff*x²
-                     where x = motor_deg - motor_k0_deg  (0.0 = pure linear model)
+    k2_coeff       : quadratic correction, active only once |k_||| >= K2_ONSET_K
+                     (0.0 = pure linear model everywhere). See k_from_motor() /
+                     motor_for_k() for the piecewise onset model.
     pixel_offset   : constant pixel shift of the MOVING beam relative to the
                      k0_pixel anchor (px).  Absorbs backlash on the sweep
                      approach direction and small k0-anchor error, which an
                      origin-forced fit would otherwise smear into the slope.
 
-    Full forward model (x = motor_deg - motor_k0_deg):
+    Full forward model (x = motor_deg - motor_k0_deg, k_off = pixel_offset/pixels_per_k):
 
-        k(x)     = pixel_offset/pixels_per_k + k_per_deg*x + k2_coeff*x²
+        |k_lin(x)| < K2_ONSET_K :  k(x) = k_off + k_per_deg*x                       (pure linear)
+        |k_lin(x)| >= K2_ONSET_K:  k(x) = k_off + k_per_deg*x + k2_coeff*(x - x_edge)²
+
+    where k_lin(x) = k_off + k_per_deg*x is the linear-only prediction, and x_edge is
+    the motor offset at which k_lin(x_edge) = ±K2_ONSET_K (whichever side x is beyond).
+    Referencing the quadratic term to x_edge keeps the model continuous in both value
+    and slope at the onset, so k2_coeff reshapes only the high-|k| tails and never
+    perturbs predictions below K2_ONSET_K.  See _k2_onset_edges().
+
         pixel(x) = k0_pixel + pixels_per_k * k(x)
-                 = k0_pixel + pixel_offset + pixels_per_deg*x + pixels_per_k*k2_coeff*x²
     """
     k0_pixel: float
     k_pos1_pixel: float
@@ -466,7 +477,7 @@ def calculate_mapping(
     # k_|| units per motor degree  (chain rule)
     k_per_deg = pixels_per_deg / pixels_per_k
 
-    # Sanity-check: motor degrees needed to reach k_|| = 1 (one NA unit).
+    # Sanity-check: motor degrees needed to reach k_|| = 1 (one unit of k0).
     # If this exceeds the safety limit the step-4 pixel entry was likely wrong.
     if abs(k_per_deg) > 0:
         deg_to_k1 = abs(1.0 / k_per_deg)
@@ -522,7 +533,7 @@ def refit_calibration(
     Why pixels_per_k is trusted and pixels_per_deg is refitted
     ----------------------------------------------------------
     pixels_per_k comes from the lamp/diffuser k=±1 landmarks — physical
-    reference points defined by the objective's NA — and does not drift with
+    reference points set by the glass-air critical angle — and does not drift with
     day-to-day alignment.
 
     pixels_per_deg comes from a single 0.200° motor step.  A 1-pixel read
@@ -684,57 +695,93 @@ def _k_offset(cal: CalibrationData) -> float:
     return getattr(cal, 'pixel_offset', 0.0) / cal.pixels_per_k
 
 
+def _k2_onset_edges(cal: CalibrationData) -> tuple:
+    """
+    Motor offsets x (relative to motor_k0_deg) at which the pure-linear model
+    k_lin(x) = k_off + k_per_deg*x reaches k|| = +K2_ONSET_K and k|| = -K2_ONSET_K.
+
+    Returns (x_pos, x_neg) — the edges for the positive- and negative-k branches
+    respectively.  Which one is numerically larger depends on the sign of
+    k_per_deg, so callers that need "beyond the band" (k_from_motor) should sort
+    them, while callers that need "the edge matching this target's sign"
+    (motor_for_k) should index by sign directly.
+    """
+    k_off = _k_offset(cal)
+    x_pos = (K2_ONSET_K - k_off) / cal.k_per_deg
+    x_neg = (-K2_ONSET_K - k_off) / cal.k_per_deg
+    return x_pos, x_neg
+
+
 def motor_for_k(k_target: float, cal: CalibrationData) -> float:
     """
     Motor position (degrees) needed to reach k_target.
 
-    The forward model is  k(x) = k_off + k_per_deg·x + k2_coeff·x²
-    (k_off = pixel_offset/pixels_per_k), so we solve for the remaining
-    k_eff = k_target − k_off:
+    Below K2_ONSET_K (default 0.8) the model is pure linear:
+        x = (k_target - k_off) / k_per_deg   (k_off = pixel_offset/pixels_per_k)
 
-    Linear model  (k2_coeff == 0):
-        x = k_eff / k_per_deg
-
-    Quadratic model  (k2_coeff != 0):
-        Solve  k2_coeff·x² + k_per_deg·x − k_eff = 0  for x,
-        picking the root closest to the linear estimate.
+    At or beyond K2_ONSET_K, the quadratic correction engages, referenced to the
+    onset edge x_edge so the model stays continuous there:
+        k_target = k_edge + k_per_deg·u + k2_coeff·u²   where u = x - x_edge
+    Solved for u (picking the root closest to the linear estimate), then
+    x = x_edge + u.  See CalibrationData docstring and _k2_onset_edges().
 
     Returns motor_k0_deg + x.
     """
-    k_eff    = k_target - _k_offset(cal)
+    k_off    = _k_offset(cal)
     k2_coeff = getattr(cal, 'k2_coeff', 0.0)
-    if k2_coeff == 0.0:
-        return cal.motor_k0_deg + k_eff / cal.k_per_deg
+
+    if k2_coeff == 0.0 or abs(k_target) < K2_ONSET_K:
+        return cal.motor_k0_deg + (k_target - k_off) / cal.k_per_deg
+
+    x_pos, x_neg = _k2_onset_edges(cal)
+    edge   = x_pos if k_target > 0 else x_neg
+    k_edge = K2_ONSET_K if k_target > 0 else -K2_ONSET_K
 
     a = k2_coeff
     b = cal.k_per_deg
-    c = -k_eff
+    c = -(k_target - k_edge)
 
     disc = b ** 2 - 4.0 * a * c
     if disc < 0:
         # No real solution — fall back to linear
-        return cal.motor_k0_deg + k_eff / cal.k_per_deg
+        return cal.motor_k0_deg + (k_target - k_off) / cal.k_per_deg
 
     sqrt_disc = float(np.sqrt(disc))
-    x1 = (-b + sqrt_disc) / (2.0 * a)
-    x2 = (-b - sqrt_disc) / (2.0 * a)
+    u1 = (-b + sqrt_disc) / (2.0 * a)
+    u2 = (-b - sqrt_disc) / (2.0 * a)
 
-    x_linear = k_eff / b             # linear estimate as tie-breaker
-    x = x1 if abs(x1 - x_linear) <= abs(x2 - x_linear) else x2
+    u_linear = (k_target - k_edge) / b     # linear estimate as tie-breaker
+    u = u1 if abs(u1 - u_linear) <= abs(u2 - u_linear) else u2
 
-    return cal.motor_k0_deg + x
+    return cal.motor_k0_deg + edge + u
 
 
 def k_from_motor(motor_pos: float, cal: CalibrationData) -> float:
     """
     k|| reached at a given motor position.
 
-    Forward model: k(x) = k_off + k_per_deg * x + k2_coeff * x²
-    where x = motor_pos - motor_k0_deg and k_off = pixel_offset/pixels_per_k.
+    Below K2_ONSET_K (default 0.8) the model is pure linear:
+        k(x) = k_off + k_per_deg * x   (k_off = pixel_offset/pixels_per_k)
+
+    At or beyond K2_ONSET_K, the quadratic correction engages, referenced to the
+    onset edge x_edge so the model stays continuous there:
+        k(x) = k_off + k_per_deg*x + k2_coeff*(x - x_edge)²
+    See CalibrationData docstring and _k2_onset_edges().
     """
     x = motor_pos - cal.motor_k0_deg
+    k_off    = _k_offset(cal)
     k2_coeff = getattr(cal, 'k2_coeff', 0.0)
-    return _k_offset(cal) + cal.k_per_deg * x + k2_coeff * x ** 2
+
+    if k2_coeff == 0.0:
+        return k_off + cal.k_per_deg * x
+
+    x_pos, x_neg = _k2_onset_edges(cal)
+    x_lo, x_hi = (x_pos, x_neg) if x_pos <= x_neg else (x_neg, x_pos)
+    if x_lo <= x <= x_hi:
+        return k_off + cal.k_per_deg * x
+
+    edge = x_hi if x > x_hi else x_lo
+    return k_off + cal.k_per_deg * x + k2_coeff * (x - edge) ** 2
 
 
 def _apply_pixel_feedback(

@@ -126,7 +126,7 @@ def _predicted_pixel(cal, k_target):
     """
     Predict the CCD pixel for a given k|| using the trusted pixels_per_k scale.
 
-    pixels_per_k comes from the lamp/diffuser NA-edge landmarks and is never
+    pixels_per_k comes from the lamp/diffuser k=±1 landmarks and is never
     changed by in-situ refits, so this prediction is always self-consistent
     regardless of how many motor-degree corrections have been applied.
 
@@ -282,7 +282,11 @@ def run_sweep(device, cal):
                         )
                     else:
                         observations.append((motor_now, actual_pix))
-                        new_cal = kdc.refit_quadratic(cal, observations)
+                        # Linear refit (pixel_offset + slope) only — the mirror → k||
+                        # mapping is linear within the pixel-reading scatter, and the
+                        # old quadratic refit added error (see README, Calibration model).
+                        new_cal = kdc.refit_calibration(cal, observations)
+                        new_cal.k2_coeff = 0.0
                         new_off = getattr(new_cal, "pixel_offset", 0.0)
 
                         # Secondary guard: reject if k_per_deg ends up physically
@@ -301,21 +305,20 @@ def run_sweep(device, cal):
                         else:
                             cal   = new_cal
                             n_obs = len(observations)
-                            if n_obs < 4:  # refit_quadratic prints its own summary for 4+
-                                print(f"\n  ── Calibration updated ({n_obs} point{'s' if n_obs > 1 else ''}) ──")
-                                print(f"     pixels_per_deg : {old_ppd:+.3f}  →  {cal.pixels_per_deg:+.3f}")
-                                print(f"     pixel_offset   : {old_off:+.1f}  →  {new_off:+.1f} px")
-                                print(f"     k_per_deg      : {cal.k_per_deg:+.4f}")
-                                resids = [
-                                    p - (cal.k0_pixel + new_off
-                                         + cal.pixels_per_deg * (m - cal.motor_k0_deg))
-                                    for m, p in observations
-                                ]
-                                rms = (sum(r ** 2 for r in resids) / n_obs) ** 0.5
-                                max_err = max(abs(r) for r in resids)
-                                print(f"     RMS residual   : {rms:.1f} px  |  max error: {max_err:.1f} px")
+                            print(f"\n  ── Calibration updated ({n_obs} point{'s' if n_obs > 1 else ''}) ──")
+                            print(f"     pixels_per_deg : {old_ppd:+.3f}  →  {cal.pixels_per_deg:+.3f}")
+                            print(f"     pixel_offset   : {old_off:+.1f}  →  {new_off:+.1f} px")
+                            print(f"     k_per_deg      : {cal.k_per_deg:+.4f}")
+                            resids = [
+                                p - (cal.k0_pixel + new_off
+                                     + cal.pixels_per_deg * (m - cal.motor_k0_deg))
+                                for m, p in observations
+                            ]
+                            rms = (sum(r ** 2 for r in resids) / n_obs) ** 0.5
+                            max_err = max(abs(r) for r in resids)
+                            print(f"     RMS residual   : {rms:.1f} px  |  max error: {max_err:.1f} px")
 
-                            # Re-aim remaining points using the updated (possibly quadratic) model.
+                            # Re-aim remaining points using the updated linear model.
                             n_remaining = len(k_ordered) - visit_idx - 1
                             if n_remaining > 0 and cal.k_per_deg != 0:
                                 for fi in range(visit_idx + 1, len(k_ordered)):
@@ -379,6 +382,7 @@ def _load_or_calibrate(device):
     if os.path.exists(bfp_cal.CALIB_JSON):
         print(f"Loading calibration from {bfp_cal.CALIB_JSON} ...")
         cal = bfp_cal.load_calibration()
+        cal.k2_coeff = 0.0   # linear model only
         print(f"  k_per_deg      = {cal.k_per_deg:+.6f} k/deg")
         print(f"  pixels_per_deg = {cal.pixels_per_deg:+.4f} px/deg")
         print(f"  motor_k0_deg   = {cal.motor_k0_deg:.3f}°")
